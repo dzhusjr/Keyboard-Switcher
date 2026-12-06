@@ -934,7 +934,8 @@ public:
     bool busy() const { return busy_; }
 
     void hold(const KBDLLHOOKSTRUCT* k, bool down) {
-        if (!down && dropKeyUp_ && k->vkCode == dropKeyUpVk_) { dropKeyUp_ = false; return; }
+        // Released during the check (a quick tap): forget it was down, or its next press looks held.
+        if (!down && dropKeyUp_ && k->vkCode == dropKeyUpVk_) { dropKeyUp_ = false; downKeys_.erase(k->vkCode); return; }
         INPUT in{};
         in.type = INPUT_KEYBOARD;
         in.ki.wVk = (WORD)k->vkCode;
@@ -978,7 +979,8 @@ private:
     Job job_;
     int nextJob_ = 1;
     vector<INPUT> held_;
-    vector<INPUT> pending_;          // an edit to the previous word, sent together with this word's
+    struct PendingEdit { size_t backs = 0; wstring text; HKL layout = nullptr; };
+    vector<PendingEdit> pending_;    // an edit to the previous word, sent together with this word's
     bool dropKeyUp_ = false;
     DWORD dropKeyUpVk_ = 0;
     std::map<DWORD, wstring> appNames_;
@@ -1179,9 +1181,39 @@ private:
         in.push_back(a);
     }
 
-    static void addText(vector<INPUT>& in, const wstring& text) {
+    /// Types `text`. Letters the active layout `typeIn` has are typed with their own keys: some apps
+    /// (Notepad on Windows 11) read Unicode-only key events late, and those sent after a space all
+    /// come out as the last one ("and the" -> "and eee"). Everything else is sent as Unicode.
+    void addText(vector<INPUT>& in, const wstring& text, HKL typeIn = nullptr) const {
+        for (int m : {VK_SHIFT, VK_CONTROL, VK_MENU, VK_LWIN, VK_RWIN})    // a held modifier would change the keys
+            if (GetAsyncKeyState(m) & 0x8000) typeIn = nullptr;
         for (wchar_t c : text) {
             if (c == L' ') { addKey(in, VK_SPACE); continue; }
+            SHORT r = typeIn && isAlpha(c) ? VkKeyScanExW(c, typeIn) : -1;
+            if (r != -1) {
+                WORD vk = LOBYTE(r), scan = (WORD)MapVirtualKeyExW(vk, MAPVK_VK_TO_VSC, typeIn);
+                bool typed = false;
+                for (bool shift : {false, true}) {      // with Caps Lock on, Shift gives the lowercase letter
+                    if (Layouts::charFor(Key{vk, scan, shift, caps_}, typeIn) != wstring(1, c)) continue;
+                    INPUT k{};
+                    k.type = INPUT_KEYBOARD;
+                    k.ki.dwExtraInfo = kOwnInput;
+                    k.ki.wVk = VK_LSHIFT;
+                    k.ki.wScan = 0x2A;
+                    if (shift) in.push_back(k);
+                    k.ki.wVk = vk;
+                    k.ki.wScan = scan;
+                    in.push_back(k);
+                    k.ki.dwFlags = KEYEVENTF_KEYUP;
+                    in.push_back(k);
+                    k.ki.wVk = VK_LSHIFT;
+                    k.ki.wScan = 0x2A;
+                    if (shift) in.push_back(k);
+                    typed = true;
+                    break;
+                }
+                if (typed) continue;
+            }
             INPUT a{};
             a.type = INPUT_KEYBOARD;
             a.ki.wScan = c;
@@ -1193,9 +1225,16 @@ private:
         }
     }
 
-    /// One SendInput call: the edit, the swallowed key (if any), then everything typed meanwhile.
-    void send(vector<INPUT> in, WORD swallowedKey) {
-        in.insert(in.begin(), pending_.begin(), pending_.end());
+    /// One SendInput call: the queued edit of the previous word, this edit, the swallowed key (if any),
+    /// then everything typed meanwhile. `switching`: the layout changes right after, which the app may
+    /// apply before it reads these keys, so the queued edit is sent as Unicode only.
+    void send(vector<INPUT> in, WORD swallowedKey, bool switching = false) {
+        vector<INPUT> edits;
+        for (const PendingEdit& e : pending_) {
+            for (size_t i = 0; i < e.backs; i++) addKey(edits, VK_BACK);
+            addText(edits, e.text, switching ? nullptr : e.layout);
+        }
+        in.insert(in.begin(), edits.begin(), edits.end());
         pending_.clear();
         if (swallowedKey) addKey(in, swallowedKey);
         in.insert(in.end(), held_.begin(), held_.end());
@@ -1327,7 +1366,7 @@ private:
         vector<INPUT> in;
         for (size_t i = 0; i < oldText.size(); i++) addKey(in, VK_BACK);
         addText(in, newText);
-        send(in, job_.heldKey);       // the Space or Return that ended the word
+        send(in, job_.heldKey, true); // the Space or Return that ended the word
         switchLayout(to);
 
         Correction c;
@@ -1429,8 +1468,8 @@ private:
         HKL otherHkl = switchTo;
         vector<INPUT> in;
         for (size_t i = 0; i < screen.size(); i++) addKey(in, VK_BACK);
-        addText(in, *fix);
-        send(in, job_.heldKey);
+        addText(in, *fix, otherLayout ? nullptr : screenHkl);
+        send(in, job_.heldKey, otherLayout);
         if (otherLayout) switchLayout(otherHkl);
 
         Correction c;
@@ -1516,8 +1555,7 @@ private:
             std::optional<wstring> fixed = g_smart.correct(c.p, lang, earlierWord(2, c.prevEnglish), next);
             if (!fixed || exceptions().count(*fixed)) return;
             logLine(L"smart (with the next word): '" + c.p + L" " + c.c + L"' -> '" + *fixed + L" " + c.c + L"'");
-            for (size_t i = 0; i < c.c.size() + 1 + c.p.size(); i++) addKey(pending_, VK_BACK);
-            addText(pending_, *fixed + L" " + c.c);
+            pending_.push_back({c.c.size() + 1 + c.p.size(), *fixed + L" " + c.c, c.c == job_.enText ? g_layouts.en : g_layouts.uk});
             history_.pop_back();
             history_.push_back({{}, true});      // typed as text: no key equivalent to return to
             Correction cc;
@@ -1589,8 +1627,7 @@ private:
         }
         if (!fieldShows(f, from + L" " + cur)) { logLine(L"short previous: the field doesn't show '" + from + L" " + cur + L"'"); return; }
         logLine(L"short previous: '" + from + L" " + cur + L"' -> '" + to + L" " + cur + L"'");
-        for (size_t i = 0; i < cur.size() + 1 + from.size(); i++) addKey(pending_, VK_BACK);
-        addText(pending_, to + L" " + cur);
+        pending_.push_back({cur.size() + 1 + from.size(), to + L" " + cur, here});
         history_.pop_back();
         history_.push_back({{}, true});
         Correction c;
@@ -1618,7 +1655,7 @@ private:
         vector<INPUT> in;
         for (size_t i = 0; i < c.inserted.size() + 1; i++) addKey(in, VK_BACK);
         addText(in, c.typedText + L" ");
-        send(in, 0);
+        send(in, 0, true);
         switchLayout(c.fromLayout);
         g_smart.learn(std::set<wstring>(c.words.begin(), c.words.end()));
         for (const wstring& w : c.words) {
