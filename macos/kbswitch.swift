@@ -599,6 +599,7 @@ enum FieldState { case verified, unverified, unknown, notText, secure, mismatch 
 enum FocusedField {
     private static let textRoles: Set<String> = [kAXTextFieldRole, kAXTextAreaRole, kAXComboBoxRole, "AXSearchField"]
     private static let openers: Set<Character> = ["(", "«", "“", "„"]
+    private static let invisible: Set<Character> = ["\u{200B}", "\u{200C}", "\u{200D}", "\u{2060}", "\u{FEFF}"]
 
     private static func attr(_ el: AXUIElement, _ name: String) -> CFTypeRef? {
         var value: CFTypeRef?
@@ -635,9 +636,10 @@ enum FocusedField {
 
         // Apps draw keystrokes asynchronously: when typing fast the last letters may not be in the
         // field yet. Re-read a few times before deciding the text doesn't match.
+        // Browsers update what they report a little later than native apps.
         var result = FieldState.mismatch
-        for attempt in 0..<4 {
-            if attempt > 0 { usleep(15_000) }
+        for attempt in 0..<7 {
+            if attempt > 0 { usleep(attempt < 4 ? 15_000 : 25_000) }
             result = compare(el, candidates)
             if result != .mismatch { break }
         }
@@ -673,16 +675,18 @@ enum FocusedField {
         guard AXValueGetValue(rv as! AXValue, .cfRange, &sel) else { return .unverified }
         guard sel.length == 0 else { detail += " selection"; return .mismatch }
         let longest = candidates.map { $0.utf16.count }.max() ?? 0
-        let from = max(0, sel.location - longest - 1)
-        guard let text = string(el, CFRange(location: from, length: sel.location - from)) else {
+        let from = max(0, sel.location - longest - 3)
+        guard let raw = string(el, CFRange(location: from, length: sel.location - from)) else {
             detail += " caret=\(sel.location) text=unreadable"; return .unverified
         }
+        // Web editors keep invisible markers next to the caret (zero-width spaces, joiners).
+        // and type a no-break space for a space at the end of a line (it matters for undo: "word ").
+        let text = String(raw.filter { !invisible.contains($0) }.map { $0 == "\u{00A0}" ? " " : $0 })
         detail += " caret=\(sel.location) before-caret='\(text)'"
         for (i, word) in candidates.enumerated() where !word.isEmpty && text.hasSuffix(word) {
-            let start = sel.location - word.utf16.count
             let before = text.dropLast(word.count)
             let boundary: Bool
-            if start == 0 { boundary = true }
+            if before.isEmpty && from == 0 { boundary = true }
             else if let c = before.last { boundary = c.isWhitespace || openers.contains(c) }
             else { boundary = false }
             if boundary { matched = i; return .verified }
@@ -826,13 +830,31 @@ final class Engine: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
+    /// Chromium-based browsers and Electron apps build the accessibility tree of web pages only
+    /// once something asks for it, and lazily: until then the text box in a page (the ChatGPT
+    /// composer, say) can't be read, so fixes there worked only sometimes. Ask for it up front.
+    private static let chromiumBrowsers: Set<String> = [
+        "com.google.Chrome", "com.google.Chrome.beta", "com.google.Chrome.dev", "com.google.Chrome.canary",
+        "org.chromium.Chromium", "com.microsoft.edgemac", "com.microsoft.edgemac.Beta", "com.brave.Browser",
+        "company.thebrowser.Browser", "com.operasoftware.Opera", "com.vivaldi.Vivaldi", "com.openai.atlas",
+        "ai.perplexity.comet", "com.yandex.desktop.yandex-browser"]
+
     private func exposeElectron(_ app: NSRunningApplication) {
-        guard settings.electronAccessibility, !electronDone.contains(app.processIdentifier),
-              let url = app.bundleURL?.appendingPathComponent("Contents/Frameworks/Electron Framework.framework"),
-              FileManager.default.fileExists(atPath: url.path) else { return }
+        guard settings.electronAccessibility, !electronDone.contains(app.processIdentifier) else { return }
+        let electron = app.bundleURL.map {
+            FileManager.default.fileExists(atPath: $0.appendingPathComponent("Contents/Frameworks/Electron Framework.framework").path)
+        } ?? false
+        let browser = Engine.chromiumBrowsers.contains(app.bundleIdentifier ?? "")
+        guard electron || browser else { return }
         electronDone.insert(app.processIdentifier)
-        AXUIElementSetAttributeValue(AXUIElementCreateApplication(app.processIdentifier),
-                                     "AXManualAccessibility" as CFString, kCFBooleanTrue)
+        let el = AXUIElementCreateApplication(app.processIdentifier)
+        AXUIElementSetMessagingTimeout(el, 0.2)
+        let manual = AXUIElementSetAttributeValue(el, "AXManualAccessibility" as CFString, kCFBooleanTrue)
+        // Older Chromium only listens to the attribute VoiceOver sets.
+        if manual != .success, browser {
+            AXUIElementSetAttributeValue(el, "AXEnhancedUserInterface" as CFString, kCFBooleanTrue)
+        }
+        DebugLog.write("web accessibility on for \(app.bundleIdentifier ?? "?") (\(manual == .success ? "manual" : "enhanced"))")
     }
 
     private func reloadIfChanged(force: Bool = false) {
@@ -857,6 +879,7 @@ final class Engine: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if let t = tap, CGEvent.tapIsEnabled(tap: t) != on { CGEvent.tapEnable(tap: t, enable: on) }
         if on {
             lexicon.load()
+            if let app = NSWorkspace.shared.frontmostApplication { exposeElectron(app) }
             // App Nap would delay the event tap after a while in the background.
             if activity == nil {
                 activity = ProcessInfo.processInfo.beginActivity(
@@ -1091,6 +1114,8 @@ final class Engine: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if let a = enToUk, let b = ukToEn {
             if settings.transliteration, transliterate(enChars, appID, streak: streak, proxy) { return true }
             if settings.typoFixing == "careful", fixTypo(enChars, ukChars, appID, proxy) { return true }
+            // Fix typos off: still catch a word typed in the wrong layout with one slip (ghbdsnb → привіт).
+            if settings.typoFixing == "off", fixTypo(enChars, ukChars, appID, proxy, wrongLayoutOnly: true) { return true }
             if settings.typoFixing == "smart", smartFix(enChars, ukChars, appID, proxy) { return true }
             return skip("en '\(enText)' / uk '\(ukText)': nothing to fix (en→uk: \(a); uk→en: \(b))")
         }
@@ -1296,7 +1321,9 @@ final class Engine: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// one word (implemnet → implement, привіи → привіт). Tried on the spelling on screen first, then
     /// on the other layout's spelling (a typo typed in the wrong layout too). Only plain lowercase
     /// words of 4+ letters, only in fields whose text can be read; ambiguous cases are left alone.
-    private func fixTypo(_ enChars: [String], _ ukChars: [String], _ appID: String, _ proxy: CGEventTapProxy) -> Bool {
+    /// `wrongLayoutOnly`: only "typed in the wrong layout, with one slip" (with Fix typos off).
+    private func fixTypo(_ enChars: [String], _ ukChars: [String], _ appID: String, _ proxy: CGEventTapProxy,
+                         wrongLayoutOnly: Bool = false) -> Bool {
         func skip(_ why: String) -> Bool { DebugLog.write("typo skip: \(why)"); return false }
         guard buffer.count >= 4, let en = layouts.english, let uk = layouts.ukrainian else { return false }
         let enText = enChars.joined(), ukText = ukChars.joined()
@@ -1307,9 +1334,7 @@ final class Engine: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // Never touch a real word: only words that are words in neither layout.
         guard !lexicon.isWord(enText, "en"), !lexicon.isWord(ukText, "uk") else { return false }
 
-        let field = FocusedField.check(candidates: [enText, ukText])
-        guard field == .verified else { return skip("field check: \(field) in \(appID)") }
-        let onScreenEnglish = FocusedField.matched == 0
+        guard let onScreenEnglish = screenIsEnglish(enText, ukText, appID) else { return skip("can't tell what's on screen") }
         let enSide: Side = (enText, "en", en, enPlain, enChars), ukSide: Side = (ukText, "uk", uk, ukPlain, ukChars)
         let screen = onScreenEnglish ? enSide : ukSide, other = onScreenEnglish ? ukSide : enSide
 
@@ -1323,7 +1348,7 @@ final class Engine: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }, isWord: { self.lexicon.isWord($0, side.lang) }, deadline: deadline)
         }
         var target = screen
-        var fix = search(screen)
+        var fix = wrongLayoutOnly ? nil : search(screen)
         if fix == nil, let f = search(other) { fix = f; target = other }   // wrong layout and a typo
         guard let fixed = fix else { return skip("no single word one letter away from '\(screen.text)'") }
         guard !exceptions.contains(fixed) else { return skip("'\(fixed)' is in exceptions") }
@@ -1332,6 +1357,26 @@ final class Engine: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     typealias Side = (text: String, lang: String, layout: KeyLayout, plain: Bool, chars: [String])
+
+    /// Whether the English spelling is the one on screen: read from the field or, when the field
+    /// can't be read but the word's start was seen, taken from the current layout (the fix then
+    /// replaces exactly the keys typed, as the layout fix does there). nil: can't tell / no match.
+    private func screenIsEnglish(_ enText: String, _ ukText: String, _ appID: String) -> Bool? {
+        let field = FocusedField.check(candidates: [enText, ukText])
+        switch field {
+        case .verified:
+            return FocusedField.matched == 0
+        case .unverified, .unknown, .notText:
+            if field != .unverified && settings.requireTextField { DebugLog.write("  not a text field (\(field)) in \(appID)"); return nil }
+            guard atWordStart, let en = layouts.english else { DebugLog.write("  text unreadable in \(appID), word start not seen"); return nil }
+            let id = Layouts.currentID()
+            DebugLog.write("  text unreadable (\(field)) in \(appID): going by the current layout \(id)")
+            return id == en.id
+        case .secure, .mismatch:
+            DebugLog.write("  field check: \(field) \(FocusedField.detail) in \(appID)")
+            return nil
+        }
+    }
 
     /// Deletes the word on screen and types `fixed` (switching layout if it's in the other language).
     private func replaceWord(screen: Side, target: Side, fixed: String, _ proxy: CGEventTapProxy) -> Bool {
@@ -1388,17 +1433,24 @@ final class Engine: NSObject, NSApplicationDelegate, NSMenuDelegate {
             return enWord || ukWord ? false : skip("no confident correction for '\(enText)' / '\(ukText)'")
         }
 
-        let field = FocusedField.check(candidates: [enText, ukText])
-        guard field == .verified else { return skip("field check: \(field) in \(appID)") }
-        let onScreenEnglish = FocusedField.matched == 0
+        guard let onScreenEnglish = screenIsEnglish(enText, ukText, appID) else { return skip("can't tell what's on screen") }
         let screen = onScreenEnglish ? enSide : ukSide, other = onScreenEnglish ? ukSide : enSide
         let screenWord = onScreenEnglish ? enWord : ukWord, otherWord = onScreenEnglish ? ukWord : enWord
+        let screenFix = onScreenEnglish ? enFix : ukFix, otherFix = onScreenEnglish ? ukFix : enFix
 
         var target = screen
-        var fix = onScreenEnglish ? enFix : ukFix
-        if fix == nil, !screenWord, !otherWord {                  // wrong layout and a typo
-            fix = onScreenEnglish ? ukFix : enFix
-            target = other
+        var fix = screenFix
+        if !screenWord, !otherWord, let o = otherFix {             // wrong layout and a typo
+            // Both readings have a fix: keep the one that explains the keys better (a typo in the
+            // language on screen, or the other language typed in the wrong layout with a slip).
+            var useOther = screenFix == nil
+            if !useOther {
+                let s = smart.reading(screen.text.lowercased(), lang: screen.lang, prev: earlierWord(1, in: screen.layout, screen.lang))
+                let w = smart.reading(other.text.lowercased(), lang: other.lang, prev: earlierWord(1, in: other.layout, other.lang))
+                useOther = w > s
+                DebugLog.write("smart: '\(screen.text)' as \(screen.lang) \(Int(s)), as \(other.lang) \(Int(w))")
+            }
+            if useOther { fix = o; target = other }
         }
         guard let fixed = fix else { return skip("no confident correction for '\(screen.text)'") }
         guard !exceptions.contains(fixed) else { return skip("'\(fixed)' is in exceptions") }

@@ -710,8 +710,9 @@ private:
     // field yet, so re-read a few times before reporting text that doesn't match.
     FieldRead readWithRetries(const FieldRequest& r) {
         FieldRead f;
-        for (int attempt = 0; attempt < 4; attempt++) {
-            if (attempt) Sleep(15);
+        // Browsers update what they report a little later than native apps.
+        for (int attempt = 0; attempt < 7; attempt++) {
+            if (attempt) Sleep(attempt < 4 ? 15 : 25);
             f = readOnce();
             if (f.state != FieldState::Readable || f.selection || r.endings.empty()) return f;
             for (const wstring& e : r.endings) if (!e.empty() && endsWith(f.before, e)) return f;
@@ -759,6 +760,14 @@ private:
                     BSTR text = nullptr;
                     if (SUCCEEDED(back->GetText(kBack + 16, &text))) {
                         f.before = text ? wstring(text, SysStringLen(text)) : wstring();
+                        // Web editors keep invisible markers by the caret and type a no-break
+                        // space for a space at the end of a line.
+                        wstring clean;
+                        for (wchar_t c : f.before) {
+                            if (c == 0x200B || c == 0x200C || c == 0x200D || c == 0x2060 || c == 0xFEFF) continue;
+                            clean += c == 0xA0 ? L' ' : c;
+                        }
+                        f.before = clean;
                         f.atStart = -moved < kBack;
                         f.state = FieldState::Readable;
                         SysFreeString(text);
@@ -821,6 +830,8 @@ struct Job {
     Correction undo;
     bool learn = false;
     bool tooShort = false;     // only checked to give the previous word context
+    bool atStart = false;      // the word's start was seen (a Space, Enter, click... right before it)
+    HKL layout = nullptr;      // the layout active when the word ended
     WORD heldKey = VK_SPACE;   // the key we swallowed to start the job
 };
 
@@ -1024,13 +1035,14 @@ private:
 
     // ---- foreground app -------------------------------------------------------------------
 
-    struct Foreground { wstring exe; bool elevated = false; };
+    struct Foreground { wstring exe; bool elevated = false; HKL layout = nullptr; };
 
     Foreground foreground() {
         Foreground fg;
         HWND w = GetForegroundWindow();
         DWORD pid = 0;
-        GetWindowThreadProcessId(w, &pid);
+        DWORD thread = GetWindowThreadProcessId(w, &pid);
+        fg.layout = GetKeyboardLayout(thread);
         if (!pid) return fg;
         HANDLE p = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
         if (!p) { fg.elevated = true; return fg; }
@@ -1119,7 +1131,8 @@ private:
         bool translit = config.transliteration && ukrainianReading(j.enText, streak, why).has_value();
         bool smart = config.typoFixing == L"smart" && g_smart.ready();
         bool enWord = g_lexicon.isWord(j.enText, L"en"), ukWord = g_lexicon.isWord(j.ukText, L"uk");
-        bool typo = ((config.typoFixing == L"careful" && buffer_.size() >= 4) || (smart && buffer_.size() >= 3)) &&
+        // Fix typos off still catches a word typed in the wrong layout with one slip (ghbdsnb -> привіт).
+        bool typo = ((config.typoFixing != L"smart" && buffer_.size() >= 4) || (smart && buffer_.size() >= 3)) &&
                     (Typos::isPlain(j.enText, L"en") || Typos::isPlain(j.ukText, L"uk")) && !enWord && !ukWord;
         // Smart: a rare dictionary word one slip from a very common one (kike -> like). The engine
         // answers this in microseconds, so it's asked here, before reading the field.
@@ -1141,6 +1154,8 @@ private:
         j.kind = Job::Word;
         j.heldKey = endKey;
         j.tooShort = tooShort;
+        j.atStart = atWordStart_;
+        j.layout = fg.layout;
         begin(j, {j.enText, j.ukText});
         return true;
     }
@@ -1289,10 +1304,34 @@ private:
         finishJob();
     }
 
+    /// Browsers build their accessibility tree only once something asks for it, so the first words
+    /// after opening a page or switching tabs can't be read (the ChatGPT box worked "sometimes").
+    static bool isBrowser(const wstring& exe) {
+        static const std::set<wstring> names = {L"chrome.exe", L"msedge.exe", L"brave.exe", L"opera.exe", L"vivaldi.exe",
+                                                L"firefox.exe", L"arc.exe", L"chatgpt.exe", L"chromium.exe", L"yandex.exe"};
+        return names.count(lower(exe)) > 0;
+    }
+
     void finishWord(const FieldRead& f) {
-        if (f.state != FieldState::Readable) { logLine(wstring(L"skip: ") + stateName(f.state) + L" in " + job_.app); skipWord(); return; }
-        bool inEnglish = fieldShows(f, job_.enText), inUkrainian = fieldShows(f, job_.ukText);
-        if (!inEnglish && !inUkrainian) { logLine(L"skip: the field doesn't show the typed word"); skipWord(); return; }
+        bool inEnglish = false, inUkrainian = false;
+        if (f.state == FieldState::Readable) {
+            inEnglish = fieldShows(f, job_.enText);
+            inUkrainian = fieldShows(f, job_.ukText);
+            if (!inEnglish && !inUkrainian) { logLine(L"skip: the field doesn't show the typed word (" + f.detail + L")"); skipWord(); return; }
+        } else {
+            // Can't read the text: if the word's start was seen, go by the layout it was typed in. The
+            // fix then replaces exactly the keys typed (retyping the same text if that guess is wrong).
+            bool usable = f.state == FieldState::Unreadable || (f.state == FieldState::NoText && isBrowser(job_.app));
+            if (!usable || !job_.atStart || job_.tooShort) {
+                logLine(wstring(L"skip: ") + stateName(f.state) + L" in " + job_.app + (job_.atStart ? L"" : L", word start not seen"));
+                skipWord();
+                return;
+            }
+            inEnglish = LOWORD((UINT_PTR)job_.layout) == LOWORD((UINT_PTR)g_layouts.en);
+            inUkrainian = LOWORD((UINT_PTR)job_.layout) == LOWORD((UINT_PTR)g_layouts.uk);
+            if (!inEnglish && !inUkrainian) { logLine(L"skip: text unreadable and the layout is neither English nor Ukrainian"); skipWord(); return; }
+            logLine(wstring(L"text unreadable (") + stateName(f.state) + L") in " + job_.app + L": going by the layout, " + (inEnglish ? L"English" : L"Ukrainian"));
+        }
         if (config.typoFixing == L"smart") fixPreviousWord(f);
         if (job_.tooShort) { if (!questionMark(f)) skipWord(); return; }
 
@@ -1301,6 +1340,7 @@ private:
             // A Latin word that is fine as English may still be transliterated (in context).
             if (inEnglish && config.transliteration && transliterate(f)) return;
             if (config.typoFixing == L"careful" && fixTypo(inEnglish)) return;
+            if (config.typoFixing == L"off" && fixTypo(inEnglish, true)) return;
             if (config.typoFixing == L"smart" && smartFix(inEnglish)) return;
             // This word shows which language you're writing in: fix a short word before it (jr? -> ок?).
             convertShortPrevious(f, inEnglish);
@@ -1437,7 +1477,8 @@ private:
     /// Optional mode: a word that is not a word in either layout but one common slip away from exactly
     /// one word (implemnet -> implement). Tried on the spelling on screen first, then on the other
     /// layout's spelling (a typo typed in the wrong layout too).
-    bool fixTypo(bool inEnglish) {
+    /// `wrongLayoutOnly`: only "typed in the wrong layout, with one slip" (with Fix typos off).
+    bool fixTypo(bool inEnglish, bool wrongLayoutOnly = false) {
         if (job_.keys.size() < 4) return false;
         wstring screen = inEnglish ? job_.enText : job_.ukText, other = inEnglish ? job_.ukText : job_.enText;
         wstring screenLang = inEnglish ? L"en" : L"uk", otherLang = inEnglish ? L"uk" : L"en";
@@ -1449,7 +1490,7 @@ private:
         ULONGLONG deadline = GetTickCount64() + 40;     // never hold up typing for long
         std::optional<wstring> fix;
         bool otherLayout = false;
-        if (Typos::isPlain(screen, screenLang)) fix = Typos::correction(screen, screenLang, screenHkl, deadline);
+        if (!wrongLayoutOnly && Typos::isPlain(screen, screenLang)) fix = Typos::correction(screen, screenLang, screenHkl, deadline);
         if (!fix && Typos::isPlain(other, otherLang)) {
             fix = Typos::correction(other, otherLang, otherHkl, deadline);
             otherLayout = fix.has_value();
@@ -1524,9 +1565,15 @@ private:
         bool otherLayout = false;
         // A dictionary word only changes if it's a rare word one slip from a very common one (kike -> like).
         if (Typos::isPlain(screen, screenLang)) fix = g_smart.correct(screen, screenLang, earlierWord(1, inEnglish), std::nullopt, screenWord);
-        if (!fix && !screenWord && Typos::isPlain(other, otherLang)) {
-            fix = g_smart.correct(other, otherLang, earlierWord(1, !inEnglish), std::nullopt);
-            otherLayout = fix.has_value();
+        if (!screenWord && Typos::isPlain(other, otherLang)) {                 // wrong layout and a typo
+            std::optional<wstring> o = g_smart.correct(other, otherLang, earlierWord(1, !inEnglish), std::nullopt);
+            // Both readings have a fix: keep the one that explains the keys better.
+            if (o && fix) {
+                double s = g_smart.reading(lower(screen), screenLang, earlierWord(1, inEnglish));
+                double w = g_smart.reading(lower(other), otherLang, earlierWord(1, !inEnglish));
+                if (w <= s) o.reset();
+            }
+            if (o) { fix = o; otherLayout = true; }
         }
         if (!fix || exc.count(*fix)) { logLine(L"smart skip: no confident correction for '" + screen + L"'"); return false; }
         logLine(L"smart: '" + screen + L"' -> '" + *fix + L"' in " + job_.app);
