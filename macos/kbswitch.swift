@@ -703,24 +703,45 @@ enum FocusedField {
         return from == 0 ? text : nil                    // no boundary within reach: give up
     }
 
-    /// Screen rectangle (top-left origin) of the `length` UTF-16 units right before the caret.
-    static func boundsBeforeCaret(_ length: Int) -> CGRect? {
+    /// Where to show something about the `length` UTF-16 units right before the caret: their screen
+    /// rectangle (top-left origin), or the nearest thing the app reports. `how` says which.
+    static func boundsBeforeCaret(_ length: Int) -> (rect: CGRect, how: String)? {
         let system = AXUIElementCreateSystemWide()
         AXUIElementSetMessagingTimeout(system, 0.08)
         guard let f = attr(system, kAXFocusedUIElementAttribute), CFGetTypeID(f) == AXUIElementGetTypeID() else { return nil }
         let el = f as! AXUIElement
         AXUIElementSetMessagingTimeout(el, 0.08)
-        guard let rv = attr(el, kAXSelectedTextRangeAttribute), CFGetTypeID(rv) == AXValueGetTypeID() else { return nil }
-        var sel = CFRange()
-        guard AXValueGetValue(rv as! AXValue, .cfRange, &sel) else { return nil }
-        var range = CFRange(location: max(0, sel.location - length), length: min(length, sel.location))
-        guard let v = AXValueCreate(.cfRange, &range) else { return nil }
-        var out: CFTypeRef?
-        guard AXUIElementCopyParameterizedAttributeValue(el, kAXBoundsForRangeParameterizedAttribute as CFString, v, &out) == .success,
-              let o = out, CFGetTypeID(o) == AXValueGetTypeID() else { return nil }
-        var rect = CGRect.zero
-        guard AXValueGetValue(o as! AXValue, .cgRect, &rect), rect.height > 0, rect.origin != .zero else { return nil }
-        return rect
+        func bounds(_ location: Int, _ count: Int) -> CGRect? {
+            var range = CFRange(location: max(0, location), length: max(0, count))
+            guard let v = AXValueCreate(.cfRange, &range) else { return nil }
+            var out: CFTypeRef?
+            guard AXUIElementCopyParameterizedAttributeValue(el, kAXBoundsForRangeParameterizedAttribute as CFString, v, &out) == .success,
+                  let o = out, CFGetTypeID(o) == AXValueGetTypeID() else { return nil }
+            var rect = CGRect.zero
+            guard AXValueGetValue(o as! AXValue, .cgRect, &rect), rect.height > 1, rect.origin != .zero else { return nil }
+            return rect
+        }
+        if let rv = attr(el, kAXSelectedTextRangeAttribute), CFGetTypeID(rv) == AXValueGetTypeID() {
+            var sel = CFRange()
+            if AXValueGetValue(rv as! AXValue, .cfRange, &sel) {
+                if let r = bounds(sel.location - length, min(length, sel.location)) { return (r, "word") }
+                // Some apps only answer for a single character, or for the caret itself.
+                if sel.location > 0, let r = bounds(sel.location - 1, 1) {
+                    return (CGRect(x: r.maxX - r.width * CGFloat(length), y: r.minY, width: r.width * CGFloat(length), height: r.height), "last letter")
+                }
+                if let r = bounds(sel.location, 0) { return (CGRect(x: r.minX, y: r.minY, width: 1, height: r.height), "caret") }
+            }
+        }
+        // A single-line box: just above it.
+        var pos = CGPoint.zero, size = CGSize.zero
+        if let p = attr(el, kAXPositionAttribute), CFGetTypeID(p) == AXValueGetTypeID(), AXValueGetValue(p as! AXValue, .cgPoint, &pos),
+           let s = attr(el, kAXSizeAttribute), CFGetTypeID(s) == AXValueGetTypeID(), AXValueGetValue(s as! AXValue, .cgSize, &size),
+           size.height > 0, size.height < 80 {
+            return (CGRect(x: pos.x + 8, y: pos.y, width: 1, height: size.height), "text box")
+        }
+        // Last resort: at the mouse pointer.
+        let m = NSEvent.mouseLocation, primary = NSScreen.screens.first?.frame.height ?? 0
+        return (CGRect(x: m.x, y: primary - m.y, width: 1, height: 16), "mouse pointer")
     }
 
     private static func compare(_ el: AXUIElement, _ candidates: [String]) -> FieldState {
@@ -1644,9 +1665,11 @@ final class Engine: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 options.append((w, target))
             }
         }
-        guard !options.isEmpty, let rect = FocusedField.boundsBeforeCaret(screen.text.utf16.count) else {
+        guard !options.isEmpty, let spot = FocusedField.boundsBeforeCaret(screen.text.utf16.count) else {
             DebugLog.write("unsure about '\(screen.text)': nowhere to show a choice"); return
         }
+        let rect = spot.rect
+        DebugLog.write("choice shown at the \(spot.how): \(Int(rect.minX)),\(Int(rect.minY))")
         let typed = zip(buffer, screen.chars).map { Key(code: $0.code, shift: $0.shift, caps: $0.caps, char: $1) }
         offer = Offer(screen: screen, typed: typed, options: options)
         DebugLog.write("unsure about '\(screen.text)': offering \(options.map { $0.text })")
