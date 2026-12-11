@@ -409,12 +409,29 @@ u32 orthographyKey(u32 w) {
     return w;
 }
 
+bool near(const KBModel* m, char32_t a, char32_t b);
+
+/// Short words: two neighbouring keys hit instead of the right ones (vjlyd -> можна), same length.
+bool twoNearSlips(const KBModel* m, const u32& t, const u32& c) {
+    if (t.size() != c.size()) return false;
+    int diffs = 0;
+    for (size_t i = 0; i < t.size(); i++) {
+        if (t[i] == c[i]) continue;
+        if (++diffs > 2 || !near(m, t[i], c[i])) return false;
+    }
+    return diffs == 2;
+}
+
 bool isSubsequence(const u32& a, const u32& b) {
     size_t i = 0;
     for (char32_t c : b) if (i < a.size() && a[i] == c) i++;
     return i == a.size();
 }
 
+#ifndef KB_SLIP2
+#define KB_SLIP2 4.5
+#endif
+const double kSlip2Common = std::log(std::pow(10.0, KB_SLIP2 - 9));   // short words: two slips only into very common words
 #ifndef KB_SKIP_MIN
 #define KB_SKIP_MIN 4
 #endif
@@ -530,7 +547,8 @@ int kb_correct(KBModel* m, const char* typedUtf8, const char* prevUtf8, const ch
             std::sort(a.begin(), a.end()); std::sort(b.begin(), b.end());
             if (a != b || distance(typed, c.text) != 1) continue;
         }
-        if (shortWord && c.text.size() != typed.size() + 2 && distance(typed, c.text) > 1) continue;
+        if (shortWord && c.text.size() != typed.size() + 2 && distance(typed, c.text) > 1 &&
+            !(c.id >= 0 && m->uni[c.id] >= kSlip2Common && twoNearSlips(m, typed, c.text))) continue;
         if (shortWord && c.text.size() == typed.size() + 2 && !isSubsequence(typed, c.text)) continue;
         if (realWord && (c.id < 0 || m->uni[c.id] < kCommonRealWord || distance(typed, c.text) != 1)) continue;
         if (++looked > m->budget) return 0;
