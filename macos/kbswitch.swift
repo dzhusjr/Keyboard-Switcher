@@ -80,6 +80,8 @@ struct Config {
     var debugLog = false
     var transliteration = false
     var typoFixing = "off"          // off | careful | smart
+    var askWhenUnsure = true        // Smart: a small list of words when it isn't sure
+    var offerSound = true
     var englishLayout = "auto"
     var ukrainianLayout = "auto"
     var exceptions = Set<String>()
@@ -111,6 +113,8 @@ struct Config {
             case "transliteration": s.transliteration = flag
             case "autocorrect": if flag && s.typoFixing == "off" { s.typoFixing = "careful" }   // older setting
             case "typo_fixing": if ["off", "careful", "smart"].contains(value.lowercased()) { s.typoFixing = value.lowercased() }
+            case "ask_when_unsure": s.askWhenUnsure = flag
+            case "offer_sound": s.offerSound = flag
             case "english_layout": s.englishLayout = value
             case "ukrainian_layout": s.ukrainianLayout = value
             case "excluded_apps":
@@ -142,6 +146,8 @@ struct Config {
         debug_log = \(debugLog)
         transliteration = \(transliteration)
         typo_fixing = \(typoFixing)
+        ask_when_unsure = \(askWhenUnsure)
+        offer_sound = \(offerSound)
 
         """
         try? FileManager.default.createDirectory(at: Files.dir, withIntermediateDirectories: true)
@@ -429,6 +435,14 @@ final class SmartCorrector {
     }
 
     /// `valid`: the word is in the dictionary (then only a rare word one slip from a very common one changes).
+    /// After a `correct` that returned nil because it wasn't sure: words worth offering, best first.
+    func suggestions(lang: String) -> [String] {
+        guard let m = lang == "en" ? en : uk else { return [] }
+        var out = [CChar](repeating: 0, count: 512)
+        guard kb_suggestions(m, &out, Int32(out.count)) > 0 else { return [] }
+        return String(cString: out).split(separator: "\n").map(String.init)
+    }
+
     /// How plausible `word` is as meant in `lang` (itself, or its best correction minus the slip).
     func reading(_ word: String, lang: String, prev: String?) -> Double {
         guard let m = lang == "en" ? en : uk else { return -1e9 }
@@ -689,6 +703,26 @@ enum FocusedField {
         return from == 0 ? text : nil                    // no boundary within reach: give up
     }
 
+    /// Screen rectangle (top-left origin) of the `length` UTF-16 units right before the caret.
+    static func boundsBeforeCaret(_ length: Int) -> CGRect? {
+        let system = AXUIElementCreateSystemWide()
+        AXUIElementSetMessagingTimeout(system, 0.08)
+        guard let f = attr(system, kAXFocusedUIElementAttribute), CFGetTypeID(f) == AXUIElementGetTypeID() else { return nil }
+        let el = f as! AXUIElement
+        AXUIElementSetMessagingTimeout(el, 0.08)
+        guard let rv = attr(el, kAXSelectedTextRangeAttribute), CFGetTypeID(rv) == AXValueGetTypeID() else { return nil }
+        var sel = CFRange()
+        guard AXValueGetValue(rv as! AXValue, .cfRange, &sel) else { return nil }
+        var range = CFRange(location: max(0, sel.location - length), length: min(length, sel.location))
+        guard let v = AXValueCreate(.cfRange, &range) else { return nil }
+        var out: CFTypeRef?
+        guard AXUIElementCopyParameterizedAttributeValue(el, kAXBoundsForRangeParameterizedAttribute as CFString, v, &out) == .success,
+              let o = out, CFGetTypeID(o) == AXValueGetTypeID() else { return nil }
+        var rect = CGRect.zero
+        guard AXValueGetValue(o as! AXValue, .cgRect, &rect), rect.height > 0, rect.origin != .zero else { return nil }
+        return rect
+    }
+
     private static func compare(_ el: AXUIElement, _ candidates: [String]) -> FieldState {
         guard let rv = attr(el, kAXSelectedTextRangeAttribute),
               CFGetTypeID(rv) == AXValueGetTypeID() else { return .unverified }
@@ -728,6 +762,90 @@ enum FocusedField {
         guard range.location >= 0, range.location + range.length <= units.count else { return nil }
         let slice = Array(units[range.location ..< range.location + range.length])
         return String(utf16CodeUnits: slice, count: slice.count)
+    }
+}
+
+// MARK: - Choice popup
+
+/// A small list drawn above the word when Smart isn't sure. Never takes focus: keys are read by the
+/// event tap, so typing simply continues in the app.
+final class OfferPanel {
+    private let panel: NSPanel
+    private let view = OfferView()
+
+    init() {
+        panel = NSPanel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: true)
+        panel.level = .popUpMenu
+        panel.isOpaque = false
+        panel.backgroundColor = .clear
+        panel.hasShadow = true
+        panel.ignoresMouseEvents = true
+        panel.hidesOnDeactivate = false
+        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient, .ignoresCycle]
+        panel.contentView = view
+    }
+
+    /// `rect`: the word, in screen coordinates with a top-left origin (as Accessibility reports it).
+    func show(rows: [String], selected: Int, above rect: CGRect) {
+        view.rows = rows
+        view.selected = selected
+        let size = view.fittingSize
+        let primary = NSScreen.screens.first?.frame.height ?? 0
+        let wordTop = primary - rect.minY, wordBottom = primary - rect.maxY        // Cocoa: bottom-left origin
+        var origin = NSPoint(x: rect.minX - 8, y: wordTop + 4)
+        let screen = NSScreen.screens.first(where: { $0.frame.contains(NSPoint(x: rect.midX, y: wordBottom)) }) ?? NSScreen.main
+        if let f = screen?.visibleFrame {
+            if origin.y + size.height > f.maxY { origin.y = wordBottom - size.height - 4 }   // no room above
+            origin.x = min(max(origin.x, f.minX + 4), f.maxX - size.width - 4)
+        }
+        panel.setFrame(NSRect(origin: origin, size: size), display: true)
+        view.needsDisplay = true
+        panel.orderFrontRegardless()
+    }
+
+    func select(_ i: Int) { view.selected = i; view.needsDisplay = true }
+    func hide() { panel.orderOut(nil) }
+
+    /// A short, quiet system sound.
+    static func chime() {
+        guard let s = NSSound(named: NSSound.Name("Tink"))?.copy() as? NSSound else { return }
+        s.volume = 0.35
+        s.play()
+    }
+}
+
+final class OfferView: NSView {
+    var rows: [String] = []
+    var selected = 0
+    private let font = NSFont.systemFont(ofSize: 13)
+    private let hintFont = NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .regular)
+    private let rowHeight: CGFloat = 22, pad: CGFloat = 5
+
+    override var fittingSize: NSSize {
+        let widest = rows.map { ($0 as NSString).size(withAttributes: [.font: font]).width }.max() ?? 0
+        return NSSize(width: ceil(widest) + 48, height: CGFloat(rows.count) * rowHeight + 2 * pad)
+    }
+    override var isFlipped: Bool { true }
+
+    override func draw(_ dirtyRect: NSRect) {
+        let shape = NSBezierPath(roundedRect: bounds.insetBy(dx: 0.5, dy: 0.5), xRadius: 8, yRadius: 8)
+        NSColor.windowBackgroundColor.withAlphaComponent(0.97).setFill()
+        shape.fill()
+        NSColor.separatorColor.setStroke()
+        shape.stroke()
+        for (i, row) in rows.enumerated() {
+            let r = NSRect(x: pad, y: pad + CGFloat(i) * rowHeight, width: bounds.width - 2 * pad, height: rowHeight)
+            let isSel = i == selected, isKeep = i == rows.count - 1
+            if isSel {
+                NSColor.selectedContentBackgroundColor.setFill()
+                NSBezierPath(roundedRect: r, xRadius: 5, yRadius: 5).fill()
+            }
+            let hint = isKeep ? "esc" : "\(i + 1)"
+            (hint as NSString).draw(at: NSPoint(x: r.minX + 7, y: r.minY + 4),
+                                    withAttributes: [.font: hintFont, .foregroundColor: isSel ? NSColor.white.withAlphaComponent(0.7) : NSColor.tertiaryLabelColor])
+            let color: NSColor = isSel ? .white : isKeep ? .secondaryLabelColor : .labelColor
+            (row as NSString).draw(at: NSPoint(x: r.minX + 34, y: r.minY + 3), withAttributes: [.font: font, .foregroundColor: color])
+        }
     }
 }
 
@@ -947,6 +1065,7 @@ final class Engine: NSObject, NSApplicationDelegate, NSMenuDelegate {
     // MARK: Event handling
 
     private func reset(_ why: String) {
+        dismissOffer()
         translitStreak = false
         if DebugLog.on, !buffer.isEmpty || !history.isEmpty || atWordStart {
             DebugLog.write("forget word \(spell(buffer)): \(why)")
@@ -1005,6 +1124,10 @@ final class Engine: NSObject, NSApplicationDelegate, NSMenuDelegate {
             reset("mouse click"); return pass
         }
         if event.getIntegerValueField(.eventSourceUserData) == Engine.marker { return pass }
+        if offer != nil {
+            let shortcutKey = !event.flags.intersection([.maskCommand, .maskControl, .maskAlternate]).isEmpty
+            if handleOfferKey(Int(event.getIntegerValueField(.keyboardEventKeycode)), shortcutKey, proxy) { return nil }
+        }
 
         let pending = last
         last = nil
@@ -1448,13 +1571,20 @@ final class Engine: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         // Ask the engine first: it's fast and needs no access to the text field. A dictionary word
         // only changes if it's a rare word one slip from a very common one (kike → like).
+        var unsure: [String: [String]] = [:]
         func attempt(_ side: Side, valid: Bool) -> String? {
             guard side.plain else { return nil }
-            return smart.correct(side.text, lang: side.lang, prev: earlierWord(1, in: side.layout, side.lang), next: nil, valid: valid)
+            let fix = smart.correct(side.text, lang: side.lang, prev: earlierWord(1, in: side.layout, side.lang), next: nil, valid: valid)
+            if fix == nil { unsure[side.lang] = smart.suggestions(lang: side.lang) }
+            return fix
         }
         let enFix = attempt(enSide, valid: enWord), ukFix = attempt(ukSide, valid: ukWord)
         guard enFix != nil || ukFix != nil else {
-            return enWord || ukWord ? false : skip("no confident correction for '\(enText)' / '\(ukText)'")
+            if enWord || ukWord { return false }
+            if !(unsure["en", default: []].isEmpty && unsure["uk", default: []].isEmpty) {
+                offerChoice(enSide, ukSide, unsure["en", default: []], unsure["uk", default: []], appID)
+            }
+            return skip("no confident correction for '\(enText)' / '\(ukText)'")
         }
 
         guard let onScreenEnglish = screenIsEnglish(enText, ukText, appID) else { return skip("can't tell what's on screen") }
@@ -1480,6 +1610,124 @@ final class Engine: NSObject, NSApplicationDelegate, NSMenuDelegate {
         guard !exceptions.contains(fixed) else { return skip("'\(fixed)' is in exceptions") }
         DebugLog.write("smart: '\(screen.text)' → '\(fixed)' in \(appID)")
         return replaceWord(screen: screen, target: target, fixed: fixed, proxy)
+    }
+
+    // MARK: Asking when unsure
+
+    private struct Offer {
+        let screen: Side
+        let typed: [Key]                         // the word's keys, as typed
+        let options: [(text: String, target: Side)]
+        var selected = 0
+        let shown = Date()
+    }
+    private var offer: Offer?
+    private lazy var offerPanel = OfferPanel()
+
+    /// Smart wasn't sure: show the likely words above the one typed (it stays as typed unless you
+    /// pick one). Only after Space, and only where the word can be seen on screen.
+    private func offerChoice(_ enSide: Side, _ ukSide: Side, _ enSug: [String], _ ukSug: [String], _ appID: String) {
+        guard settings.askWhenUnsure, endKey.code == UInt16(kVK_Space) else { return }
+        guard FocusedField.check(candidates: [enSide.text, ukSide.text]) == .verified else { return }
+        let onScreenEnglish = FocusedField.matched == 0
+        let screen = onScreenEnglish ? enSide : ukSide, other = onScreenEnglish ? ukSide : enSide
+        let exceptions = settings.exceptions.union(sessionIgnore)
+        var options: [(text: String, target: Side)] = []
+        for (words, target) in [(onScreenEnglish ? enSug : ukSug, screen), (onScreenEnglish ? ukSug : enSug, other)] {
+            for w in words where options.count < 3 && !exceptions.contains(w) && !options.contains(where: { $0.text == w }) {
+                options.append((w, target))
+            }
+        }
+        guard !options.isEmpty, let rect = FocusedField.boundsBeforeCaret(screen.text.utf16.count) else {
+            DebugLog.write("unsure about '\(screen.text)': nowhere to show a choice"); return
+        }
+        let typed = zip(buffer, screen.chars).map { Key(code: $0.code, shift: $0.shift, caps: $0.caps, char: $1) }
+        offer = Offer(screen: screen, typed: typed, options: options)
+        DebugLog.write("unsure about '\(screen.text)': offering \(options.map { $0.text })")
+        let rows = options.map { $0.text } + ["keep “\(screen.text)”"]
+        let sound = settings.offerSound
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self, self.offer != nil else { return }
+            self.offerPanel.show(rows: rows, selected: 0, above: rect)
+            if sound { OfferPanel.chime() }
+            let shown = self.offer?.shown
+            DispatchQueue.main.asyncAfter(deadline: .now() + 15) { [weak self] in
+                if let self = self, self.offer?.shown == shown { self.dismissOffer() }     // left alone: keep the word
+            }
+        }
+    }
+
+    /// Keys while the choice is shown: ↑↓ move, Enter/Tab picks, 1–3 picks, Esc keeps the word.
+    /// Anything else closes it and is typed as usual. Returns true if the key was used.
+    private func handleOfferKey(_ code: Int, _ shortcut: Bool, _ proxy: CGEventTapProxy) -> Bool {
+        guard var o = offer else { return false }
+        if Date().timeIntervalSince(o.shown) > 15 || shortcut { dismissOffer(); return false }
+        let count = o.options.count + 1                      // + "keep"
+        switch code {
+        case kVK_UpArrow, kVK_DownArrow:
+            o.selected = (o.selected + (code == kVK_UpArrow ? count - 1 : 1)) % count
+            offer = o
+            let sel = o.selected
+            DispatchQueue.main.async { [weak self] in self?.offerPanel.select(sel) }
+            return true
+        case kVK_Return, kVK_ANSI_KeypadEnter, kVK_Tab:
+            pickOffer(o.selected, proxy); return true
+        case kVK_ANSI_1, kVK_ANSI_2, kVK_ANSI_3:
+            let i = code == kVK_ANSI_1 ? 0 : code == kVK_ANSI_2 ? 1 : 2
+            guard i < o.options.count else { dismissOffer(); return false }
+            pickOffer(i, proxy); return true
+        case kVK_Escape:
+            keepOffered(); return true
+        default:
+            dismissOffer(); return false
+        }
+    }
+
+    private func dismissOffer() {
+        guard offer != nil else { return }
+        offer = nil
+        DispatchQueue.main.async { [weak self] in self?.offerPanel.hide() }
+    }
+
+    /// Esc: the word was meant. Not offered again (this session), and Smart learns it.
+    private func keepOffered() {
+        guard let o = offer else { return }
+        dismissOffer()
+        let w = o.screen.text.lowercased()
+        sessionIgnore.insert(w)
+        smart.learn([w])
+        DebugLog.write("kept '\(o.screen.text)'")
+    }
+
+    private func pickOffer(_ i: Int, _ proxy: CGEventTapProxy) {
+        guard let o = offer else { return }
+        dismissOffer()
+        guard i < o.options.count else { keepOffered(); return }
+        let choice = o.options[i]
+        guard FocusedField.check(expect: o.screen.text + " ") == .verified else {
+            DebugLog.write("choice skipped: the field no longer shows '\(o.screen.text) '"); return
+        }
+        DebugLog.write("picked '\(choice.text)' for '\(o.screen.text)'")
+        for _ in 0 ..< o.screen.text.count + 1 { post(UInt16(kVK_Delete), nil, shift: false, proxy) }
+        var newKeys: [Key] = []
+        for ch in choice.text.map(String.init) {
+            if let k = choice.target.layout.keyFor[ch] {
+                post(k.code, ch, shift: k.shift, proxy)
+                newKeys.append(Key(code: k.code, shift: k.shift, caps: false, char: ch))
+            } else {
+                post(0, ch, shift: false, proxy)
+            }
+        }
+        post(UInt16(kVK_Space), " ", shift: false, proxy)
+        if choice.target.lang != o.screen.lang { selectLayout(choice.target.layout.source) }
+        if let top = history.last, top.keys.map({ $0.code }) == o.typed.map({ $0.code }) {
+            history.removeLast()
+            if newKeys.count == choice.text.count {
+                for part in newKeys.split(whereSeparator: { $0.char == " " }) { history.append((Array(part), top.atStart, true)) }
+            }
+        }
+        last = Correction(typed: o.typed, inserted: choice.text, from: o.screen.layout.source,
+                          words: [o.screen.text], time: Date())
     }
 
     /// The word `back` places before the current one, spelled in a layout, if it's a plain word.
@@ -1884,6 +2132,11 @@ struct SettingsView: View {
                     Text("Off").tag("off")
                     Text("Careful: one slip (implemnet)").tag("careful")
                     Text("Smart: context, slang, badly mangled words").tag("smart")
+                }
+                if model.config.typoFixing == "smart" {
+                    Toggle("When unsure, show a choice (↑↓ Enter, Esc keeps)", isOn: $model.config.askWhenUnsure)
+                    Toggle("Play a sound with the choice", isOn: $model.config.offerSound)
+                        .disabled(!model.config.askWhenUnsure)
                 }
             }
             Section {

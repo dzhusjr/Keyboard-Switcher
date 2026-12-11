@@ -54,6 +54,13 @@ int kb_correct(KBModel* m, const char* typed, const char* prev, const char* next
  */
 double kb_reading(KBModel* m, const char* typed, const char* prev);
 
+/**
+ * After a kb_correct call that returned 0 because it wasn't sure (several close words, or not far
+ * enough ahead of leaving the word as typed): up to 3 words worth offering, best first, separated
+ * by '\n'. Returns how many (0: nothing to offer). Valid until the next kb_correct call.
+ */
+int kb_suggestions(KBModel* m, char* out, int out_size);
+
 #ifdef __cplusplus
 }
 #endif

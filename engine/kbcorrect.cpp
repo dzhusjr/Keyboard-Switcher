@@ -153,6 +153,8 @@ struct KBModel {
     std::unordered_map<uint64_t, double> confusions;    // (typed << 32 | meant) -> cost
     bool ukrainian = false;
     int budget = 20000;
+    std::vector<std::pair<double, u32>> scored;   // candidates of the last kb_correct call
+    std::vector<u32> suggestions;                 // when it wasn't sure: words worth offering
 };
 
 namespace {
@@ -428,6 +430,16 @@ bool isSubsequence(const u32& a, const u32& b) {
     return i == a.size();
 }
 
+#ifndef KB_SUGGEST_LEAD
+#define KB_SUGGEST_LEAD 1.0     // offered words must beat leaving the word as typed by this much
+#endif
+#ifndef KB_SUGGEST_SEEN
+#define KB_SUGGEST_SEEN 1.0     // no offers for a typed word at least this common (Zipf): slang
+#endif
+const double kSuggestSeen = std::log(std::pow(10.0, KB_SUGGEST_SEEN - 9));
+#ifndef KB_SUGGEST_RANGE
+#define KB_SUGGEST_RANGE 3.0    // ...and be within this much of the best one
+#endif
 #ifndef KB_SLIP2
 #define KB_SLIP2 4.5
 #endif
@@ -480,6 +492,21 @@ int kb_knows(KBModel* m, const char* word) {
 
 void kb_set_budget(KBModel* m, int candidates) { if (m && candidates > 0) m->budget = candidates; }
 
+int kb_suggestions(KBModel* m, char* out, int outSize) {
+    if (!m || !out || outSize <= 0) return 0;
+    std::string s;
+    int n = 0;
+    for (const u32& w : m->suggestions) {
+        std::string e = encode(w);
+        if (s.size() + e.size() + 2 > (size_t)outSize) break;
+        if (n) s += '\n';
+        s += e;
+        n++;
+    }
+    memcpy(out, s.c_str(), s.size() + 1);
+    return n;
+}
+
 double kb_reading(KBModel* m, const char* typedUtf8, const char* prevUtf8) {
     if (!m || !typedUtf8) return -1e9;
     u32 typed = decode(typedUtf8);
@@ -506,6 +533,8 @@ int kb_correct(KBModel* m, const char* typedUtf8, const char* prevUtf8, const ch
                char* out, int outSize, double* margin) {
     if (margin) *margin = 0;
     if (!m || !typedUtf8 || !out || outSize <= 0) return 0;
+    m->scored.clear();
+    m->suggestions.clear();
     u32 typed = decode(typedUtf8);
     if (typed.size() < 3 || isLearned(m, typed)) return 0;
 
@@ -551,11 +580,12 @@ int kb_correct(KBModel* m, const char* typedUtf8, const char* prevUtf8, const ch
             !(c.id >= 0 && m->uni[c.id] >= kSlip2Common && twoNearSlips(m, typed, c.text))) continue;
         if (shortWord && c.text.size() == typed.size() + 2 && !isSubsequence(typed, c.text)) continue;
         if (realWord && (c.id < 0 || m->uni[c.id] < kCommonRealWord || distance(typed, c.text) != 1)) continue;
-        if (++looked > m->budget) return 0;
+        if (++looked > m->budget) break;
         double s = score(c.id, c.text) - typingCost(m, typed, c.text);
         // Typing two or more letters too many is rarer than each extra letter alone suggests
         // (bwteen is between, not been).
         if (typed.size() >= c.text.size() + 2) s -= KB_SHRINK * (typed.size() - c.text.size() - 1);
+        m->scored.push_back({s, c.text});
         if (s > best) { second = best; runnerUp = winner; best = s; winner = c.text; }
         else if (s > second) { second = s; runnerUp = c.text; }
     }
@@ -578,21 +608,38 @@ int kb_correct(KBModel* m, const char* typedUtf8, const char* prevUtf8, const ch
                        KB_SPLIT_LEN * std::max(0, (int)typed.size() - 6);
             if (nextId >= 0) s += kRightWeight * (conditional(m, ib, nextId, next) - m->uni[nextId]);
             u32 text = a + U" " + b;
+            m->scored.push_back({s, text});
             if (s > best) { second = best; runnerUp = winner; best = s; winner = text; }
             else if (s > second) { second = s; runnerUp = text; }
         }
     }
     if (winner.empty()) return 0;
     if (m->ukrainian && orthographyKey(winner) == orthographyKey(typed)) return 0;
+    if (looked > m->budget) return 0;
     double lead = best - keep;
     if (margin) *margin = lead;
     bool split = winner.find(U' ') != u32::npos;
     double needed = split ? kNonWordMargin + (typedId >= 0 ? kSeenWordMargin / 2 : 0) : realWord ? kRealWordMargin : kNonWordMargin + kExtraEditMargin * (distance(typed, winner) - 1) + (typedId < 0 ? 0 : m->uni[typedId] >= kRareWord ? kSeenWordMargin : kSeenWordMargin / 2);
-    if (lead < needed) return 0;
+    // Not sure enough to change it, but some words are clearly better than what was typed: keep
+    // them so the app can offer a choice (kb_suggestions).
+    auto offer = [&]() {
+        // Not for words people write on purpose (slang, names, Latin-letter shorthand): only for
+        // strings rare or unseen in real text.
+        if (realWord || lead < KB_SUGGEST_LEAD || (typedId >= 0 && m->uni[typedId] >= kSuggestSeen)) return 0;
+        std::sort(m->scored.begin(), m->scored.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+        for (const auto& [sc, w] : m->scored) {
+            if (sc < best - KB_SUGGEST_RANGE || sc < keep + KB_SUGGEST_LEAD || m->suggestions.size() >= 3) break;
+            if (std::find(m->suggestions.begin(), m->suggestions.end(), w) != m->suggestions.end()) continue;
+            if (m->ukrainian && orthographyKey(w) == orthographyKey(typed)) continue;
+            m->suggestions.push_back(w);
+        }
+        return 0;
+    };
+    if (lead < needed) return offer();
     // Too close to call - unless the runner-up needs more edits than the winner (mistakess: mistakes
     // vs mistake), where the nearer word is the safer reading.
     if (best - second < kAmbiguity && (runnerUp.empty() || distance(typed, runnerUp) <= distance(typed, winner) ||
-                                       best - second < KB_AMB_FAR)) return 0;
+                                       best - second < KB_AMB_FAR)) return offer();
 
     std::string s = encode(winner);
     if ((int)s.size() + 1 > outSize) return 0;
