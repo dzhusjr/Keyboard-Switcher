@@ -962,7 +962,9 @@ public:
         return false;
     }
 
-    void onFocusChanged() { reset(L"focus changed"); }
+    // A new window: what's typed next is a new word as far as KBSwitch can tell (it never deletes
+    // more than the keys typed since). Without this, after Alt+Tab a box that can't be read was skipped.
+    void onFocusChanged() { reset(L"focus changed"); atWordStart_ = true; }
 
     // ---- held keys while a check is running ------------------------------------------------
 

@@ -830,6 +830,9 @@ final class Engine: NSObject, NSApplicationDelegate, NSMenuDelegate {
         NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main) { [weak self] note in
             self?.reset("switched app")
+            // A new app: what's typed next is a new word as far as KBSwitch can tell (it never deletes
+            // more than the keys typed since). Without this, a box that can't be read was skipped.
+            self?.atWordStart = true
             if let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication {
                 self?.exposeElectron(app)
             }
