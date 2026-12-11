@@ -611,6 +611,15 @@ struct Smart {
         for (const wstring& w : words) { kb_learn(en, utf8(w).c_str()); kb_learn(uk, utf8(w).c_str()); }
     }
 
+    /// A typo of a word in `lang`: fixable, or with words worth offering.
+    bool looksLikeTypo(const wstring& word, const wstring& lang, const std::optional<wstring>& prev) {
+        KBModel* m = lang == L"en" ? en : uk;
+        if (!ready() || !m) return false;
+        if (correct(word, lang, prev, std::nullopt)) return true;
+        char out[512];
+        return kb_suggestions(m, out, sizeof out) > 0;
+    }
+
     /// How plausible `word` is as meant in `lang` (itself, or its best correction minus the slip).
     double reading(const wstring& word, const wstring& lang, const std::optional<wstring>& prev) {
         KBModel* m = lang == L"en" ? en : uk;
@@ -1364,7 +1373,12 @@ private:
         const std::optional<wstring>& why = inEnglish ? job_.enToUk : job_.ukToEn;
         if (why) {
             // A Latin word that is fine as English may still be transliterated (in context).
-            if (inEnglish && config.transliteration && transliterate(f)) return;
+            // Smart: an English typo (fial: fail, final) is not Ukrainian in Latin (фіал), unless
+            // you're already writing Ukrainian in Latin.
+            bool englishTypo = config.typoFixing == L"smart" && !job_.streak && Typos::isPlain(job_.enText, L"en") &&
+                               g_smart.looksLikeTypo(job_.enText, L"en", earlierWord(1, true));
+            if (englishTypo) logLine(L"translit skip: '" + job_.enText + L"' looks like an English typo");
+            if (inEnglish && config.transliteration && !englishTypo && transliterate(f)) return;
             if (config.typoFixing == L"careful" && fixTypo(inEnglish)) return;
             if (config.typoFixing == L"off" && fixTypo(inEnglish, true)) return;
             if (config.typoFixing == L"smart" && smartFix(inEnglish)) return;

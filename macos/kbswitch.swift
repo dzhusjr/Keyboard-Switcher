@@ -1259,7 +1259,13 @@ final class Engine: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let ukToEn = Decision.rejection(typed: ukText, converted: enText, fromLang: "uk", toLang: "en",
                                         minLength: settings.minLength, exceptions: exceptions, isWord: lexicon.isWord)
         if let a = enToUk, let b = ukToEn {
-            if settings.transliteration, transliterate(enChars, appID, streak: streak, proxy) { return true }
+            // Smart: an English typo (fial: fail, final) is not Ukrainian in Latin (фіал), unless
+            // you're already writing Ukrainian in Latin.
+            let englishTypo = settings.typoFixing == "smart" && smart.ready && !streak && Typos.isPlain(enText, "en") &&
+                (smart.correct(enText, lang: "en", prev: earlierWord(1, in: en, "en"), next: nil) != nil ||
+                 !smart.suggestions(lang: "en").isEmpty)
+            if englishTypo { DebugLog.write("translit skip: '\(enText)' looks like an English typo") }
+            if settings.transliteration, !englishTypo, transliterate(enChars, appID, streak: streak, proxy) { return true }
             if settings.typoFixing == "careful", fixTypo(enChars, ukChars, appID, proxy) { return true }
             // Fix typos off: still catch a word typed in the wrong layout with one slip (ghbdsnb → привіт).
             if settings.typoFixing == "off", fixTypo(enChars, ukChars, appID, proxy, wrongLayoutOnly: true) { return true }
