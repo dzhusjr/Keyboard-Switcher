@@ -412,10 +412,33 @@ static bool isCleanWord(const wstring& w, const wstring& lang) {
     return naturalCase(w);
 }
 
-/// nullopt = convert; otherwise the reason not to.
+/// Common words of up to 3 letters: these are meant even when the next word is in the other language.
+static bool isCommonShort(const wstring& word, const wstring& lang) {
+    static const std::set<wstring> en = {
+        L"a", L"i", L"an", L"as", L"at", L"be", L"by", L"do", L"go", L"he", L"if", L"in", L"is", L"it", L"me", L"my", L"no", L"of",
+        L"oh", L"ok", L"on", L"or", L"so", L"to", L"up", L"us", L"we", L"ya", L"yo", L"ye", L"the", L"and", L"for", L"are", L"but",
+        L"not", L"you", L"all", L"any", L"can", L"her", L"was", L"one", L"our", L"out", L"day", L"get", L"has", L"him", L"his",
+        L"how", L"man", L"new", L"now", L"old", L"see", L"two", L"way", L"who", L"boy", L"did", L"its", L"let", L"put", L"say",
+        L"she", L"too", L"use", L"yes", L"yet", L"why", L"hey", L"lol", L"omg", L"idk", L"btw", L"pls", L"thx", L"wtf", L"omw",
+        L"brb", L"tbh", L"imo", L"ily", L"ty", L"np", L"gg", L"ah", L"eh", L"hm", L"hmm", L"mm", L"uh", L"um", L"wow", L"yay",
+        L"bye", L"ask", L"bad", L"big", L"bit", L"box", L"buy", L"car", L"cat", L"cut", L"dog", L"eat", L"end", L"far", L"few",
+        L"fun", L"got", L"guy", L"hot", L"job", L"key", L"kid", L"lot", L"low", L"mom", L"dad", L"off", L"own", L"pay", L"ran",
+        L"red", L"run", L"sad", L"sat", L"set", L"sit", L"six", L"ten", L"top", L"try", L"war", L"win", L"won", L"yep", L"nah",
+        L"sec", L"min", L"max", L"app", L"web", L"via", L"per", L"etc", L"mr", L"ms", L"dr", L"vs", L"re", L"ex"};
+    static const std::set<wstring> uk = {
+        L"а", L"б", L"в", L"г", L"ж", L"з", L"й", L"і", L"ї", L"о", L"у", L"я", L"ти", L"ми", L"ви", L"він", L"вже", L"ще", L"не",
+        L"ні", L"на", L"до", L"по", L"за", L"що", L"як", L"це", L"той", L"та", L"бо", L"чи", L"же", L"але", L"від", L"при", L"про",
+        L"під", L"над", L"без", L"для", L"так", L"ага", L"ой", L"ну", L"де", L"там", L"тут", L"хто", L"чим", L"тим", L"цей", L"ця",
+        L"ці", L"мій", L"моя", L"моє", L"їх", L"її", L"нам", L"вам", L"вас", L"нас", L"їм", L"рік", L"раз", L"два", L"три", L"сам", L"лол"};
+    return (lang == L"en" ? en : uk).count(lower(word)) > 0;
+}
+
+/// nullopt = convert; otherwise the reason not to. `nextConfirms`: the next word already shows the
+/// language, so a short "word" in its own language only counts if it's a common one.
 static std::optional<wstring> rejection(const wstring& typed, const wstring& converted,
                                         const wstring& fromLang, const wstring& toLang,
-                                        int minLength, const std::set<wstring>& exceptions) {
+                                        int minLength, const std::set<wstring>& exceptions,
+                                        bool nextConfirms = false) {
     if (typed == converted) return L"same text in both layouts";
     for (wchar_t c : typed) if (c >= L'0' && c <= L'9') return L"contains digits";
     wstring src = core(typed), dst = core(converted);
@@ -424,7 +447,8 @@ static std::optional<wstring> rejection(const wstring& typed, const wstring& con
     if (!isCleanWord(dst, toLang)) return L"result '" + dst + L"' is not a clean " + toLang + L" word";
     for (const wstring& w : {typed, src, dst})
         if (exceptions.count(lower(w))) return L"'" + w + L"' is in exceptions";
-    if (g_lexicon.isWord(src, fromLang)) return L"'" + src + L"' is a real " + fromLang + L" word";
+    bool srcIsWord = nextConfirms && src.size() <= 3 ? isCommonShort(src, fromLang) : g_lexicon.isWord(src, fromLang);
+    if (srcIsWord) return L"'" + src + L"' is a real " + fromLang + L" word";
     if (!g_lexicon.isWord(dst, toLang)) return L"'" + dst + L"' is not a " + toLang + L" word";
     return std::nullopt;
 }
@@ -1668,7 +1692,7 @@ private:
             to += b.empty() ? a : b;
         }
         wstring cur = inEnglish ? job_.enText : job_.ukText;
-        if (auto why = Decision::rejection(from, to, thereLang, hereLang, std::min(2, config.minLength), exceptions())) {
+        if (auto why = Decision::rejection(from, to, thereLang, hereLang, std::min(2, config.minLength), exceptions(), true)) {
             logLine(L"short previous '" + from + L"': " + *why);
             return;
         }

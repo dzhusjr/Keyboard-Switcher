@@ -562,6 +562,27 @@ enum Decision {
     }
 
     /// nil = convert; otherwise the reason not to (used for the diagnostic log).
+    /// Common words of up to 3 letters: these are meant even when the next word is in the other language.
+    private static let commonShort: [String: Set<String>] = [
+        "en": Set("""
+            a i an as at be by do go he if in is it me my no of oh ok on or so to up us we ya yo ye
+            the and for are but not you all any can her was one our out day get has him his how man new now
+            old see two way who boy did its let put say she too use yes yet why hey lol omg idk btw pls thx wtf
+            omw brb tbh imo ily ty np gg ah eh hm hmm mm uh um wow yay bye ask bad big bit box buy car cat cut
+            dog eat end far few fun got guy hot job key kid lot low mom dad off own pay ran red run sad sat
+            set sit six ten top try war win won yep nah sec min max app web via per etc mr ms dr vs re ex
+            """.split(whereSeparator: { $0 == " " || $0 == "\n" }).map(String.init)),
+        "uk": Set("""
+            а б в г ж з й і ї о у я ти ми ви він вже ще не ні на до по за що як це той та бо чи же але від
+            при про під над без для так ага ой ну де там тут хто чим тим цей ця ці мій моя моє твій їх його
+            її нам вам вас нас їм рік день раз два три сам два вес лол
+            """.split(whereSeparator: { $0 == " " || $0 == "\n" }).map(String.init)),
+    ]
+
+    static func isCommonShort(_ word: String, _ lang: String) -> Bool {
+        commonShort[lang]?.contains(word.lowercased()) ?? false
+    }
+
     static func rejection(typed: String, converted: String, fromLang: String, toLang: String,
                           minLength: Int, exceptions: Set<String>,
                           isWord: (String, String) -> Bool) -> String? {
@@ -1539,8 +1560,14 @@ final class Engine: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         let from = fromChars.joined(), to = toChars.joined(), cur = current.joined()
         let exceptions = settings.exceptions.union(sessionIgnore)
+        // The next word already says which language this is, so a short "word" in its own language
+        // only blocks this if it's a common one: spell checkers accept many 2-3 letter abbreviations
+        // (nb, rf…), which were stopping nb зараз → ти зараз.
+        let isWord: (String, String) -> Bool = { [lexicon] w, lang in
+            lang == there.lang && w.count <= 3 ? Decision.isCommonShort(w, lang) : lexicon.isWord(w, lang)
+        }
         if let why = Decision.rejection(typed: from, converted: to, fromLang: there.lang, toLang: here.lang,
-                                        minLength: min(2, settings.minLength), exceptions: exceptions, isWord: lexicon.isWord) {
+                                        minLength: min(2, settings.minLength), exceptions: exceptions, isWord: isWord) {
             DebugLog.write("short previous '\(from)': \(why)")
             return false
         }
