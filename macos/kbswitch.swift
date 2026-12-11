@@ -1015,17 +1015,32 @@ final class Engine: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private static let chromiumBrowsers: Set<String> = [
         "com.google.Chrome", "com.google.Chrome.beta", "com.google.Chrome.dev", "com.google.Chrome.canary",
         "org.chromium.Chromium", "com.microsoft.edgemac", "com.microsoft.edgemac.Beta", "com.brave.Browser",
-        "company.thebrowser.Browser", "com.operasoftware.Opera", "com.vivaldi.Vivaldi", "com.openai.atlas",
+        "company.thebrowser.Browser", "com.operasoftware.Opera", "com.operasoftware.OperaAir", "com.operasoftware.OperaGX",
+        "com.vivaldi.Vivaldi", "com.openai.atlas", "com.sigmaos.sigmaos.macos", "com.naver.Whale",
         "ai.perplexity.comet", "com.yandex.desktop.yandex-browser"]
+
+    private var webApps = Set<String>()
+
+    /// Any other Chromium browser: its "<Name> Framework.framework" carries the helper apps.
+    private func isChromium(_ bundle: URL?) -> Bool {
+        guard let dir = bundle?.appendingPathComponent("Contents/Frameworks"),
+              let items = try? FileManager.default.contentsOfDirectory(atPath: dir.path) else { return false }
+        return items.contains { name in
+            name.hasSuffix(" Framework.framework") && name != "Electron Framework.framework" &&
+                FileManager.default.fileExists(atPath: dir.appendingPathComponent(name).appendingPathComponent("Versions/Current/Helpers").path)
+        }
+    }
 
     private func exposeElectron(_ app: NSRunningApplication) {
         guard settings.electronAccessibility, !electronDone.contains(app.processIdentifier) else { return }
         let electron = app.bundleURL.map {
             FileManager.default.fileExists(atPath: $0.appendingPathComponent("Contents/Frameworks/Electron Framework.framework").path)
         } ?? false
-        let browser = Engine.chromiumBrowsers.contains(app.bundleIdentifier ?? "")
+        let browser = Engine.chromiumBrowsers.contains(app.bundleIdentifier ?? "") || isChromium(app.bundleURL)
         guard electron || browser else { return }
         electronDone.insert(app.processIdentifier)
+        // Until the page's text is exposed, the focused element there is unknown: still a text box.
+        if let id = app.bundleIdentifier { webApps.insert(id) }
         let el = AXUIElementCreateApplication(app.processIdentifier)
         AXUIElementSetMessagingTimeout(el, 0.2)
         let manual = AXUIElementSetAttributeValue(el, "AXManualAccessibility" as CFString, kCFBooleanTrue)
@@ -1033,7 +1048,7 @@ final class Engine: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if manual != .success, browser {
             AXUIElementSetAttributeValue(el, "AXEnhancedUserInterface" as CFString, kCFBooleanTrue)
         }
-        DebugLog.write("web accessibility on for \(app.bundleIdentifier ?? "?") (\(manual == .success ? "manual" : "enhanced"))")
+        DebugLog.write("web accessibility on for \(app.bundleIdentifier ?? "?") (\(manual == .success ? "manual" : browser ? "enhanced" : "not accepted"))")
     }
 
     private func reloadIfChanged(force: Bool = false) {
@@ -1327,7 +1342,9 @@ final class Engine: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 return skip("'\(typedInEnglish ? enText : ukText)' is on screen and is fine: \(why)")
             }
         case .unverified, .unknown, .notText:
-            if field != .unverified && settings.requireTextField { return skip("not a text field (\(field)) in \(appID)") }
+            if field != .unverified && settings.requireTextField && !(field == .unknown && webApps.contains(appID)) {
+                return skip("not a text field (\(field)) in \(appID)")
+            }
             guard atWordStart else { return skip("text unreadable in \(appID) and word start not seen") }
             // Can't read the text, and macOS's idea of the layout may be stale. Use the only direction
             // that makes sense: if the screen already shows the result, it is retyped unchanged.
@@ -1567,7 +1584,9 @@ final class Engine: NSObject, NSApplicationDelegate, NSMenuDelegate {
         case .verified:
             return FocusedField.matched == 0
         case .unverified, .unknown, .notText:
-            if field != .unverified && settings.requireTextField { DebugLog.write("  not a text field (\(field)) in \(appID)"); return nil }
+            if field != .unverified && settings.requireTextField && !(field == .unknown && webApps.contains(appID)) {
+                DebugLog.write("  not a text field (\(field)) in \(appID)"); return nil
+            }
             guard atWordStart, let en = layouts.english else { DebugLog.write("  text unreadable in \(appID), word start not seen"); return nil }
             let id = Layouts.currentID()
             DebugLog.write("  text unreadable (\(field)) in \(appID): going by the current layout \(id)")
