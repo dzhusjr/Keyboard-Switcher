@@ -492,6 +492,12 @@ int kb_knows(KBModel* m, const char* word) {
 
 void kb_set_budget(KBModel* m, int candidates) { if (m && candidates > 0) m->budget = candidates; }
 
+double kb_frequency(KBModel* m, const char* wordUtf8) {
+    if (!m || !wordUtf8) return -1e9;
+    int id = findWord(m, decode(wordUtf8));
+    return id < 0 ? -1e9 : m->uni[id];
+}
+
 int kb_suggestions(KBModel* m, char* out, int outSize) {
     if (!m || !out || outSize <= 0) return 0;
     std::string s;

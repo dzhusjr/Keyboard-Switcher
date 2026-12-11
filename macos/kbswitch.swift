@@ -257,6 +257,14 @@ final class Layouts {
 // MARK: - Transliteration (optional): privit → привіт
 
 enum Translit {
+    /// English written without apostrophes and chat shorthand: never Ukrainian in Latin (im ≠ їм).
+    static let englishShorthand: Set<String> = [
+        "im", "ive", "id", "ill", "dont", "cant", "wont", "isnt", "arent", "wasnt", "werent", "didnt", "doesnt",
+        "couldnt", "wouldnt", "shouldnt", "hasnt", "havent", "hadnt", "youre", "youve", "youll", "youd", "theyre",
+        "theyve", "thats", "whats", "lets", "its", "hes", "shes", "u", "ur", "ok", "okay", "lol", "omg", "idk",
+        "btw", "pls", "plz", "thx", "ty", "np", "gonna", "wanna", "gotta", "kinda", "sorta", "ya", "yeah", "yep",
+        "nope", "hmm", "haha", "lmao", "brb", "tbh", "imo", "rn", "nvm", "wtf", "bro", "dude", "bruh"]
+
     /// Latin spellings and the Cyrillic they can stand for, most likely first. Casual and official
     /// (KMU 2010) romanisations both occur, and the soft sign is usually left out (sohodni →
     /// сьогодні), so several readings are tried against the dictionary.
@@ -435,6 +443,14 @@ final class SmartCorrector {
     }
 
     /// `valid`: the word is in the dictionary (then only a rare word one slip from a very common one changes).
+    /// How common `word` is in `lang` text, on the Zipf scale (3 ≈ once per million words); very
+    /// low if never seen or the data isn't loaded.
+    func zipf(_ word: String, lang: String) -> Double {
+        guard let m = lang == "en" ? en : uk else { return -99 }
+        let f = kb_frequency(m, word)
+        return f < -1e8 ? -99 : f / log(10) + 9
+    }
+
     /// After a `correct` that returned nil because it wasn't sure: words worth offering, best first.
     func suggestions(lang: String) -> [String] {
         guard let m = lang == "en" ? en : uk else { return [] }
@@ -1413,9 +1429,19 @@ final class Engine: NSObject, NSApplicationDelegate, NSMenuDelegate {
         guard word == lower || word == upper || word == capitalized else { why = "unusual casing '\(word)'"; return nil }
         let exceptions = settings.exceptions.union(sessionIgnore)
         guard !exceptions.contains(lower) else { why = "'\(word)' is in exceptions"; return nil }
-        if !allowEnglish && lexicon.isWord(word, "en") { why = "'\(word)' is English"; return nil }
         guard var cyr = Translit.convert(lower, isWord: { self.lexicon.isWord($0, "uk") }) else {
             why = "no Ukrainian reading of '\(word)'"; return nil
+        }
+        // English too (a dictionary word, chat shorthand like im/dont, or a frequent English token):
+        // never on its own, and in context only short everyday Ukrainian words (yak → як, ty → ти),
+        // not common English ones (im not → їм нот, type → типе).
+        let englishZipf = smart.zipf(lower, lang: "en")
+        if lexicon.isWord(word, "en") || Translit.englishShorthand.contains(lower) || englishZipf >= 3 {
+            if !allowEnglish { why = "'\(word)' is English"; return nil }
+            // ...or a word more common in Ukrainian than in English (mama → мама, not → нот: no).
+            guard Decision.isCommonShort(cyr, "uk") || (smart.ready && smart.zipf(cyr, lang: "uk") >= max(englishZipf, 3)) else {
+                why = "'\(word)' is common English"; return nil
+            }
         }
         guard !exceptions.contains(cyr) else { why = "'\(cyr)' is in exceptions"; return nil }
         if word == upper { cyr = cyr.uppercased() } else if word == capitalized && word != lower {

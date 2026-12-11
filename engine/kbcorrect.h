@@ -61,6 +61,9 @@ double kb_reading(KBModel* m, const char* typed, const char* prev);
  */
 int kb_suggestions(KBModel* m, char* out, int out_size);
 
+/** ln P(word) in this language's text (about -1e9 if never seen). Zipf = value / ln 10 + 9. */
+double kb_frequency(KBModel* m, const char* word);
+
 #ifdef __cplusplus
 }
 #endif

@@ -31,6 +31,7 @@
 #include <uiautomation.h>
 
 #include <algorithm>
+#include <cmath>
 #include <atomic>
 #include <mutex>
 #include <cstdio>
@@ -611,6 +612,14 @@ struct Smart {
         for (const wstring& w : words) { kb_learn(en, utf8(w).c_str()); kb_learn(uk, utf8(w).c_str()); }
     }
 
+    /// How common `word` is in `lang` text, on the Zipf scale; very low if unseen or not loaded.
+    double zipf(const wstring& word, const wstring& lang) {
+        KBModel* m = lang == L"en" ? en : uk;
+        if (!ready() || !m) return -99;
+        double f = kb_frequency(m, utf8(word).c_str());
+        return f < -1e8 ? -99 : f / std::log(10.0) + 9;
+    }
+
     /// A typo of a word in `lang`: fixable, or with words worth offering.
     bool looksLikeTypo(const wstring& word, const wstring& lang, const std::optional<wstring>& prev) {
         KBModel* m = lang == L"en" ? en : uk;
@@ -1129,9 +1138,25 @@ private:
         std::set<wstring> exc = exceptions();
         wstring l = lower(word);
         if (exc.count(l)) { why = L"'" + word + L"' is in exceptions"; return std::nullopt; }
-        if (!allowEnglish && g_lexicon.isWord(word, L"en")) { why = L"'" + word + L"' is English"; return std::nullopt; }
         std::optional<wstring> cyr = Translit::convert(l);
         if (!cyr) { why = L"no Ukrainian reading of '" + word + L"'"; return std::nullopt; }
+        // English too (a dictionary word, chat shorthand like im/dont, or a frequent English token):
+        // never on its own, and in context only short everyday Ukrainian words (yak -> як, ty -> ти),
+        // not common English ones (im not -> їм нот, type -> типе).
+        static const std::set<wstring> shorthand = {
+            L"im", L"ive", L"id", L"ill", L"dont", L"cant", L"wont", L"isnt", L"arent", L"wasnt", L"werent", L"didnt", L"doesnt",
+            L"couldnt", L"wouldnt", L"shouldnt", L"hasnt", L"havent", L"hadnt", L"youre", L"youve", L"youll", L"youd", L"theyre",
+            L"theyve", L"thats", L"whats", L"lets", L"its", L"hes", L"shes", L"u", L"ur", L"ok", L"okay", L"lol", L"omg", L"idk",
+            L"btw", L"pls", L"plz", L"thx", L"ty", L"np", L"gonna", L"wanna", L"gotta", L"kinda", L"sorta", L"ya", L"yeah", L"yep",
+            L"nope", L"hmm", L"haha", L"lmao", L"brb", L"tbh", L"imo", L"rn", L"nvm", L"wtf", L"bro", L"dude", L"bruh"};
+        double englishZipf = g_smart.zipf(l, L"en");
+        if (g_lexicon.isWord(word, L"en") || shorthand.count(l) || englishZipf >= 3) {
+            if (!allowEnglish) { why = L"'" + word + L"' is English"; return std::nullopt; }
+            // ...or a word more common in Ukrainian than in English (mama -> мама, not -> нот: no).
+            if (!Decision::isCommonShort(*cyr, L"uk") && !(g_smart.ready() && g_smart.zipf(*cyr, L"uk") >= std::max(englishZipf, 3.0))) {
+                why = L"'" + word + L"' is common English"; return std::nullopt;
+            }
+        }
         if (exc.count(*cyr)) { why = L"'" + *cyr + L"' is in exceptions"; return std::nullopt; }
         wstring out = *cyr;
         if (word == upper(word) && word.size() > 1) out = upper(out);
